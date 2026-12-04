@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gemini Chatbot</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+            background: #f5f5f5;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        header {
+            background: #1a1a2e;
+            color: white;
+            padding: 1rem 2rem;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+
+        header h1 {
+            font-size: 1.5rem;
+            font-weight: 600;
+        }
+
+        header p {
+            font-size: 0.875rem;
+            opacity: 0.7;
+            margin-top: 0.25rem;
+        }
+
+        main {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            max-width: 800px;
+            width: 100%;
+            margin: 0 auto;
+            padding: 1.5rem;
+        }
+
+        #chat-container {
+            flex: 1;
+            overflow-y: auto;
+            padding: 1rem;
+            display: flex;
+            flex-direction: column;
+            gap: 1rem;
+        }
+
+        .message {
+            display: flex;
+            gap: 0.75rem;
+            animation: fadeIn 0.3s ease;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .message-avatar {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            font-size: 1.25rem;
+        }
+
+        .user-message .message-avatar {
+            background: #4f46e5;
+        }
+
+        .assistant-message .message-avatar {
+            background: #10b981;
+        }
+
+        .tool-message .message-avatar {
+            background: #f59e0b;
+        }
+
+        .message-content {
+            flex: 1;
+            max-width: calc(100% - 50px);
+        }
+
+        .message-bubble {
+            padding: 0.75rem 1rem;
+            border-radius: 1rem;
+            line-height: 1.5;
+        }
+
+        .user-message .message-bubble {
+            background: #4f46e5;
+            color: white;
+            border-bottom-right-radius: 0.25rem;
+        }
+
+        .assistant-message .message-bubble {
+            background: white;
+            color: #1f2937;
+            border: 1px solid #e5e7eb;
+            border-bottom-left-radius: 0.25rem;
+        }
+
+        .tool-message .message-bubble {
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fde68a;
+            border-radius: 0.5rem;
+            font-family: monospace;
+            font-size: 0.875rem;
+        }
+
+        .message-time {
+            font-size: 0.7rem;
+            opacity: 0.6;
+            margin-top: 0.25rem;
+        }
+
+        .typing-indicator {
+            display: flex;
+            gap: 4px;
+            padding: 0.5rem 1rem;
+        }
+
+        .typing-indicator span {
+            width: 8px;
+            height: 8px;
+            background: #9ca3af;
+            border-radius: 50%;
+            animation: bounce 1.4s infinite ease-in-out both;
+        }
+
+        .typing-indicator span:nth-child(1) { animation-delay: -0.32s; }
+        .typing-indicator span:nth-child(2) { animation-delay: -0.16s; }
+
+        @keyframes bounce {
+            0%, 80%, 100% { transform: scale(0); }
+            40% { transform: scale(1); }
+        }
+
+        .input-area {
+            background: white;
+            border-top: 1px solid #e5e7eb;
+            padding: 1rem;
+            border-radius: 0 0 1rem 1rem;
+        }
+
+        .input-wrapper {
+            display: flex;
+            gap: 0.5rem;
+            align-items: flex-end;
+        }
+
+        #message-input {
+            flex: 1;
+            border: 1px solid #d1d5db;
+            border-radius: 0.5rem;
+            padding: 0.75rem 1rem;
+            font-size: 1rem;
+            resize: none;
+            min-height: 48px;
+            max-height: 150px;
+            line-height: 1.5;
+            font-family: inherit;
+        }
+
+        #message-input:focus {
+            outline: none;
+            border-color: #4f46e5;
+            box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.1);
+        }
+
+        #send-btn {
+            background: #4f46e5;
+            color: white;
+            border: none;
+            border-radius: 0.5rem;
+            padding: 0.75rem 1.5rem;
+            font-size: 1rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
+        #send-btn:hover {
+            background: #4338ca;
+        }
+
+        #send-btn:disabled {
+            background: #9ca3af;
+            cursor: not-allowed;
+        }
+
+        .tools-panel {
+            position: fixed;
+            right: -300px;
+            top: 0;
+            width: 300px;
+            height: 100vh;
+            background: white;
+            box-shadow: -4px 0 20px rgba(0,0,0,0.1);
+            z-index: 100;
+            transition: right 0.3s ease;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .tools-panel.open {
+            right: 0;
+        }
+
+        .tools-header {
+            padding: 1rem;
+            border-bottom: 1px solid #e5e7eb;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .tools-header h3 {
+            font-size: 1rem;
+            font-weight: 600;
+        }
+
+        .tools-close {
+            background: none;
+            border: none;
+            font-size: 1.5rem;
+            cursor: pointer;
+            color: #6b7280;
+        }
+
+        .tools-list {
+            flex: 1;
+            overflow-y: auto;
+            padding: 1rem;
+        }
+
+        .tool-item {
+            padding: 0.75rem;
+            border-radius: 0.5rem;
+            margin-bottom: 0.5rem;
+            background: #f9fafb;
+            border: 1px solid #e5e7eb;
+        }
+
+        .tool-name {
+            font-weight: 600;
+            font-size: 0.875rem;
+            color: #1f2937;
+        }
+
+        .tool-description {
+            font-size: 0.75rem;
+            color: #6b7280;
+            margin-top: 0.25rem;
+        }
+
+        .tools-toggle {
+            position: fixed;
+            bottom: 1.5rem;
+            right: 1.5rem;
+            width: 48px;
+            height: 48px;
+            border-radius: 50%;
+            background: #4f46e5;
+            color: white;
+            border: none;
+            cursor: pointer;
+            box-shadow: 0 4px 12px rgba(79, 70, 229, 0.3);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.25rem;
+            z-index: 50;
+        }
+
+        .markdown-content {
+            white-space: pre-wrap;
+            word-wrap: break-word;
+        }
+
+        .markdown-content code {
+            background: #f3f4f6;
+            padding: 0.125rem 0.375rem;
+            border-radius: 0.25rem;
+            font-family: monospace;
+            font-size: 0.875em;
+        }
+
+        .markdown-content pre {
+            background: #1f2937;
+            color: #e5e7eb;
+            padding: 1rem;
+            border-radius: 0.5rem;
+            overflow-x: auto;
+            margin: 0.5rem 0;
+        }
+
+        .markdown-content pre code {
+            background: none;
+            padding: 0;
+        }
+
+        .markdown-content a {
+            color: #4f46e5;
+            text-decoration: underline;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>Gemini Chatbot</h1>
+        <p>Powered by FastAPI, LangGraph & Google Gemini</p>
+    </header>
+
+    <main>
+        <div id="chat-container"></div>
+
+        <div class="input-area">
+            <div class="input-wrapper">
+                <textarea
+                    id="message-input"
+                    placeholder="Type your message... (Shift+Enter for new line)"
+                    rows="1"
+                ></textarea>
+                <button id="send-btn">Send</button>
+            </div>
+        </div>
+    </main>
+
+    <div class="tools-panel" id="tools-panel">
+        <div class="tools-header">
+            <h3>Available Tools</h3>
+            <button class="tools-close" id="tools-close">&times;</button>
+        </div>
+        <div class="tools-list" id="tools-list"></div>
+    </div>
+
+    <button class="tools-toggle" id="tools-toggle" title="View Tools">🔧</button>
+
+    <script>
+        // DOM Elements
+        const chatContainer = document.getElementById('chat-container');
+        const messageInput = document.getElementById('message-input');
+        const sendBtn = document.getElementById('send-btn');
+        const toolsPanel = document.getElementById('tools-panel');
+        const toolsList = document.getElementById('tools-list');
+        const toolsToggle = document.getElementById('tools-toggle');
+        const toolsClose = document.getElementById('tools-close');
+
+        // State
+        let sessionId = null;
+        let isLoading = false;
+        let ws = null;
+        let useWebSocket = true;
+
+        // Initialize
+        document.addEventListener('DOMContentLoaded', async () => {
+            await loadTools();
+            setupWebSocket();
+            setupEventListeners();
+            messageInput.focus();
+        });
+
+        // Load available tools
+        async function loadTools() {
+            try {
+                const response = await fetch('/api/tools');
+                const tools = await response.json();
+                renderTools(tools);
+            } catch (e) {
+                console.error('Failed to load tools:', e);
+            }
+        }
+
+        function renderTools(tools) {
+            toolsList.innerHTML = tools.map(tool => `
+                <div class="tool-item">
+                    <div class="tool-name">${tool.name}</div>
+                    <div class="tool-description">${tool.description}</div>
+                </div>
+            `).join('');
+        }
+
+        // Setup WebSocket connection
+        function setupWebSocket() {
+            sessionId = sessionId || crypto.randomUUID();
+            ws = new WebSocket(`ws://${window.location.host}/ws/chat/${sessionId}`);
+
+            ws.onopen = () => {
+                console.log('WebSocket connected');
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                handleWSMessage(data);
+            };
+
+            ws.onclose = () => {
+                console.log('WebSocket disconnected, reconnecting...');
+                setTimeout(setupWebSocket, 1000);
+            };
+
+            ws.onerror = (error) => {
+                console.error('WebSocket error:', error);
+            };
+        }
+
+        function handleWSMessage(data) {
+            switch (data.type) {
+                case 'token':
+                    appendToken(data.content);
+                    break;
+                case 'complete':
+                    finalizeMessage();
+                    break;
+                case 'typing':
+                    showTypingIndicator(data.status);
+                    break;
+                case 'error':
+                    showError(data.message);
+                    break;
+            }
+        }
+
+        // Setup event listeners
+        function setupEventListeners() {
+            // Send message on Enter (Shift+Enter for new line)
+            messageInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    sendMessage();
+                }
+            });
+
+            sendBtn.addEventListener('click', sendMessage);
+
+            // Auto-resize textarea
+            messageInput.addEventListener('input', () => {
+                messageInput.style.height = 'auto';
+                messageInput.style.height = Math.min(messageInput.scrollHeight, 150) + 'px';
+            });
+
+            // Tools panel toggle
+            toolsToggle.addEventListener('click', () => {
+                toolsPanel.classList.toggle('open');
+            });
+
+            toolsClose.addEventListener('click', () => {
+                toolsPanel.classList.remove('open');
+            });
+
+            // Close tools panel when clicking outside
+            document.addEventListener('click', (e) => {
+                if (!toolsPanel.contains(e.target) && !toolsToggle.contains(e.target)) {
+                    toolsPanel.classList.remove('open');
+                }
+            });
+        }
+
+        // Send message
+        function sendMessage() {
+            const message = messageInput.value.trim();
+            if (!message || isLoading) return;
+
+            // Add user message to chat
+            addMessage(message, 'user');
+
+            // Clear input
+            messageInput.value = '';
+            messageInput.style.height = 'auto';
+
+            // Send via WebSocket
+            if (useWebSocket && ws && ws.readyState === WebSocket.OPEN) {
+                isLoading = true;
+                sendBtn.disabled = true;
+                ws.send(JSON.stringify({ message }));
+            } else {
+                // Fallback to HTTP
+                sendMessageHTTP(message);
+            }
+        }
+
+        // HTTP fallback
+        async function sendMessageHTTP(message) {
+            isLoading = true;
+            sendBtn.disabled = true;
+            showTypingIndicator(true);
+
+            try {
+                const response = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message, session_id: sessionId }),
+                });
+
+                const data = await response.json();
+                sessionId = data.session_id;
+
+                hideTypingIndicator();
+                addMessage(data.response, 'assistant');
+
+                if (data.tool_calls && data.tool_calls.length > 0) {
+                    data.tool_calls.forEach(tc => {
+                        addMessage(`Tool: ${tc.name}(${JSON.stringify(tc.args)})`, 'tool');
+                    });
+                }
+            } catch (e) {
+                showError('Failed to send message: ' + e.message);
+            } finally {
+                isLoading = false;
+                sendBtn.disabled = false;
+                messageInput.focus();
+            }
+        }
+
+        // Add message to chat
+        function addMessage(content, role) {
+            const messageDiv = document.createElement('div');
+            messageDiv.className = `message ${role}-message`;
+            messageDiv.innerHTML = `
+                <div class="message-avatar">
+                    ${role === 'user' ? '👤' : role === 'assistant' ? '🤖' : '🔧'}
+                </div>
+                <div class="message-content">
+                    <div class="message-bubble markdown-content">${formatMarkdown(content)}</div>
+                    <div class="message-time">${formatTime(new Date())}</div>
+                </div>
+            `;
+            chatContainer.appendChild(messageDiv);
+            scrollToBottom();
+            return messageDiv;
+        }
+
+        // Append token for streaming
+        let currentAssistantMessage = null;
+        let currentContent = '';
+
+        function appendToken(token) {
+            if (!currentAssistantMessage) {
+                currentAssistantMessage = addMessage('', 'assistant');
+                currentContent = '';
+            }
+            currentContent += token;
+            const bubble = currentAssistantMessage.querySelector('.message-bubble');
+            bubble.innerHTML = formatMarkdown(currentContent);
+            scrollToBottom();
+        }
+
+        function finalizeMessage() {
+            currentAssistantMessage = null;
+            currentContent = '';
+            isLoading = false;
+            sendBtn.disabled = false;
+            hideTypingIndicator();
+            messageInput.focus();
+        }
+
+        function showTypingIndicator(show) {
+            let indicator = document.querySelector('.typing-indicator');
+            if (show) {
+                if (!indicator) {
+                    indicator = document.createElement('div');
+                    indicator.className = 'typing-indicator';
+                    indicator.innerHTML = '<span></span><span></span><span></span>';
+                    chatContainer.appendChild(indicator);
+                }
+                indicator.style.display = 'flex';
+            } else {
+                if (indicator) indicator.style.display = 'none';
+            }
+            scrollToBottom();
+        }
+
+        function hideTypingIndicator() {
+            const indicator = document.querySelector('.typing-indicator');
+            if (indicator) indicator.style.display = 'none';
+        }
+
+        function showError(message) {
+            addMessage(`Error: ${message}`, 'tool');
+            isLoading = false;
+            sendBtn.disabled = false;
+            hideTypingIndicator();
+        }
+
+        // Utility functions
+        function formatTime(date) {
+            return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        }
+
+        function scrollToBottom() {
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+        }
+
+        // Simple markdown formatting
+        function formatMarkdown(text) {
+            return text
+                .replace(/`([^`]+)`/g, '<code>$1</code>')
+                .replace(/```([\s\S]*?)```/g, '<pre><code>$1</code></pre>')
+                .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+                .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+                .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>')
+                .replace(/\n/g, '<br>');
+        }
+    </script>
+</body>
+</html>

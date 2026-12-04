@@ -1,2 +1,3 @@
-def main() -> None:
-    print("Hello from chatbot!")
+from chatbot.main import main
+
+__all__ = ["main"]
