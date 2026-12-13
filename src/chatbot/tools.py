@@ -1,7 +1,83 @@
+import ast
+import operator
 from typing import Any
 from langchain_core.tools import tool
 import httpx
 import json
+
+
+# The calculator walks the syntax tree and allows only what is listed here.
+# eval() is not used: the expression comes from the model, so it is untrusted.
+MAX_EXPRESSION_LENGTH = 200
+MAX_MAGNITUDE = 10**100
+MAX_EXPONENT = 1000
+
+
+def _power(base, exponent):
+    if abs(exponent) > MAX_EXPONENT:
+        raise ValueError("exponent is too large")
+    return pow(base, exponent)
+
+
+def _round(number, digits=None):
+    if digits is not None and abs(digits) > 100:
+        raise ValueError("too many digits")
+    return round(number, digits)
+
+
+_BINARY_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: _power,
+}
+_UNARY_OPERATORS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_FUNCTIONS = {
+    "abs": abs, "round": _round, "min": min, "max": max,
+    "sum": sum, "pow": _power, "divmod": divmod,
+}
+
+
+def _check(value):
+    """Allow only numbers, and tuples of them, within a sensible size."""
+    if isinstance(value, tuple):
+        return tuple(_check(item) for item in value)
+    if type(value) not in (int, float) or abs(value) > MAX_MAGNITUDE:
+        raise ValueError("value is not a number or is too large")
+    return value
+
+
+def _evaluate(node):
+    if isinstance(node, ast.Constant):
+        return _check(node.value)
+    if isinstance(node, ast.BinOp) and type(node.op) in _BINARY_OPERATORS:
+        left, right = _evaluate(node.left), _evaluate(node.right)
+        # Without this, (1,) * 10**9 would build a huge tuple
+        if isinstance(left, tuple) or isinstance(right, tuple):
+            raise ValueError("operators work on numbers only")
+        return _check(_BINARY_OPERATORS[type(node.op)](left, right))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPERATORS:
+        return _check(_UNARY_OPERATORS[type(node.op)](_evaluate(node.operand)))
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return tuple(_evaluate(item) for item in node.elts)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _FUNCTIONS
+        and not node.keywords
+    ):
+        args = [_evaluate(arg) for arg in node.args]
+        return _check(_FUNCTIONS[node.func.id](*args))
+    raise ValueError("only arithmetic is supported")
+
+
+def safe_eval(expression: str):
+    if len(expression) > MAX_EXPRESSION_LENGTH:
+        raise ValueError("expression is too long")
+    return _evaluate(ast.parse(expression.strip(), mode="eval").body)
 
 
 @tool
@@ -49,16 +125,12 @@ def search_web(query: str) -> str:
 
 @tool
 def calculate(expression: str) -> str:
-    """Evaluate a mathematical expression safely."""
+    """Evaluate an arithmetic expression, e.g. "2 * (3 + 4)" or "round(10 / 3, 2)".
+
+    Supports + - * / // % ** and abs, round, min, max, sum, pow, divmod.
+    """
     try:
-        # Only allow safe mathematical operations
-        allowed_names = {
-            "abs": abs, "round": round, "min": min, "max": max,
-            "sum": sum, "pow": pow, "divmod": divmod
-        }
-        # Evaluate with restricted globals
-        result = eval(expression, {"__builtins__": {}}, allowed_names)
-        return f"Result: {result}"
+        return f"Result: {safe_eval(expression)}"
     except Exception as e:
         return f"Error calculating: {str(e)}"
 

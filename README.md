@@ -1,132 +1,131 @@
-# Gemini Chatbot
+# Agentic RAG Chatbot
 
-A modern, LLM-powered chatbot built with FastAPI, LangGraph, LangChain, and Google Gemini. Features tool calling capabilities for weather, web search, calculations, and time queries.
+A chat app built with LangGraph, LangChain, Google Gemini, Chroma and FastAPI. Upload documents and ask about them, or ask for the weather, the time, a calculation or a web search.
 
-## Features
+## What it shows
 
-- **Real-time streaming chat** via WebSocket
-- **Tool calling** with LangGraph:
-  - 🌤️ Weather lookup
-  - 🔍 Web search
-  - 🧮 Mathematical calculations
-  - 🕐 Time zone queries
-- **Modern web UI** with markdown support
-- **Session management** for conversation history
-- **RESTful API** for integration
+- **LangGraph:** a custom `StateGraph` with routing, conditional edges, a retry loop, a tool-calling loop and per-session memory
+- **RAG:** loading, chunking, embeddings, a persistent vector store, relevance grading, query rewriting and citations
+- **LangChain:** tools, structured output and prompt design
+- **Engineering:** streaming over WebSocket, tests that need no API key, and an evaluation script
 
-## Quick Start
+## The graph
 
-### 1. Get a Gemini API Key
+```mermaid
+flowchart TD
+    START([question]) --> route
+    route -->|chat| agent
+    route -->|documents| retrieve
+    agent <--> tools
+    agent --> END([reply])
+    retrieve --> grade
+    grade -->|relevant| answer
+    grade -->|nothing relevant| rewrite
+    grade -->|out of retries| not_found
+    rewrite --> retrieve
+    answer --> END
+    not_found --> END
+```
 
-1. Go to [Google AI Studio](https://makersuite.google.com/app/apikey)
-2. Create a new API key
-3. Copy the key
+| Node | What it does |
+|------|--------------|
+| `route` | Chooses between the agent and the documents, and turns a follow-up into a standalone search query |
+| `agent` / `tools` | Tool-calling loop |
+| `retrieve` | Similarity search in Chroma |
+| `grade` | Keeps only the chunks that help answer the question |
+| `rewrite` | Tries a differently worded query, at most twice |
+| `answer` | Answers from the kept chunks and cites them |
+| `not_found` | Says so, without calling the model |
 
-### 2. Configure Environment
+## Quick start
+
+You need [uv](https://docs.astral.sh/uv/) and a [Gemini API key](https://aistudio.google.com/app/apikey).
 
 ```bash
-cp .env.example .env
-# Edit .env and add your GOOGLE_API_KEY
+cp .env.example .env   # add your GOOGLE_API_KEY
+uv sync
+uv run chatbot
 ```
 
-### 3. Install Dependencies
+Open <http://localhost:8000>, upload `evals/sample_handbook.md` and ask "How many days of annual leave do I get?"
+
+## Design choices
+
+- **A router, not retrieval as a tool.** The paths are explicit, easy to test and visible to the user. The cost is one extra model call when documents exist. With no documents, that call is skipped.
+- **Grading after retrieval.** Vector search always returns its closest chunks, even when none are relevant.
+- **Chunks of 1000 characters with 150 overlap.** Large enough to hold a whole policy paragraph, with overlap so a sentence on a boundary is not lost. `top_k` is 4.
+- **A limit of two rewrites.** The loop always ends, and an unanswerable question costs a known number of calls.
+- **No tools in the `answer` node.** Instructions hidden in a document cannot trigger a tool from there.
+- **No `eval` in the calculator.** Tool arguments come from the model, so they are untrusted. The calculator walks the syntax tree and allows only arithmetic.
+
+## Tests and evaluation
 
 ```bash
-pip install -e .
+uv run pytest                    # fake models, no API key
+uv run python evals/run_eval.py  # real API, takes several minutes on the free tier
 ```
 
-### 4. Run the Server
+The evaluation asks 15 questions about a fictional handbook, 12 answerable and 3 not, and reports:
 
-```bash
-# Development mode with auto-reload
-chatbot
+- **Retrieval hit rate:** the passage holding the answer is among the retrieved chunks
+- **Faithful answers:** a model judge finds every claim supported by the cited chunks
+- **Correct "not found":** unanswerable questions are refused
 
-# Or directly with uvicorn
-uvicorn chatbot.main:app --host 0.0.0.0 --port 8000 --reload
-```
+Results with `gemini-2.5-flash` on 13 December 2026: retrieval 12/12, faithful 12/12, correct "not found" 3/3. The handbook splits into only 6 chunks and 4 are retrieved, so the retrieval score is an easy one.
 
-### 5. Open in Browser
-
-Navigate to `http://localhost:8000`
-
-## Project Structure
-
-```
-chatbot/
-├── src/chatbot/
-│   ├── __init__.py      # Package entry point
-│   ├── main.py          # FastAPI application
-│   ├── config.py        # Configuration management
-│   ├── agent.py         # LangGraph agent with tools
-│   └── tools.py         # Tool definitions
-├── templates/
-│   └── chat.html        # Web UI template
-├── pyproject.toml       # Project configuration
-├── .env.example         # Environment template
-└── README.md
-```
-
-## API Endpoints
+## API
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/` | Web chat interface |
+| GET | `/` | Chat page |
+| GET | `/api/documents` | List indexed documents |
+| POST | `/api/documents` | Upload a PDF, TXT or Markdown file |
+| GET | `/api/tools` | List tools |
 | GET | `/api/health` | Health check |
-| GET | `/api/tools` | List available tools |
-| POST | `/api/chat` | Send chat message (HTTP) |
-| WS | `/ws/chat/{session_id}` | Real-time chat (WebSocket) |
+| POST | `/api/chat` | Send a message |
+| WS | `/ws/chat/{session_id}` | Chat with streaming |
 
-## Usage Examples
-
-### HTTP API
-
-```bash
-curl -X POST http://localhost:8000/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{"message": "What is the weather in Tokyo?"}'
-```
-
-### WebSocket
-
-```javascript
-const ws = new WebSocket('ws://localhost:8000/ws/chat/session-123');
-ws.onmessage = (event) => {
-  const data = JSON.parse(event.data);
-  if (data.type === 'token') {
-    console.log(data.content); // Streaming response
-  }
-};
-ws.send(JSON.stringify({ message: "Calculate 25 * 4 + 10" }));
-```
-
-## Tools
-
-The chatbot includes these built-in tools:
-
-1. **get_current_weather** - Get weather for any location
-2. **search_web** - Search the web for information
-3. **calculate** - Evaluate mathematical expressions
-4. **get_current_time** - Get time in any timezone
+The WebSocket sends `step`, `token`, `sources`, `complete`, `expired`, `typing` and `error` messages.
 
 ## Configuration
 
-Environment variables in `.env`:
+Set these in `.env`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| GOOGLE_API_KEY | - | **Required** Gemini API key |
-| HOST | 0.0.0.0 | Server host |
-| PORT | 8000 | Server port |
-| MODEL_NAME | gemini-2.0-flash-exp | Gemini model |
-| TEMPERATURE | 0.7 | Response creativity |
-| MAX_TOKENS | 4096 | Max response tokens |
+| `GOOGLE_API_KEY` | - | **Required** |
+| `MODEL_NAME` | `gemini-3.5-flash-lite` | Chat model |
+| `EMBEDDING_MODEL` | `models/gemini-embedding-001` | Embedding model |
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | Server address |
+| `SESSION_TIMEOUT_SECONDS` | `600` | Idle time before chat memory is cleared |
+| `CHUNK_SIZE` / `CHUNK_OVERLAP` | `1000` / `150` | Text splitting |
+| `TOP_K` | `4` | Chunks retrieved per search |
+| `MAX_REWRITES` | `2` | Query retries |
+| `MAX_UPLOAD_MB` | `10` | Upload size limit |
 
-## Adding Custom Tools
+## Project structure
 
-1. Define new tools in `src/chatbot/tools.py` using `@tool` decorator
-2. Add to the `TOOLS` list
-3. Restart the server
+```
+src/chatbot/
+  agent.py    LangGraph workflow and sessions
+  rag.py      Loading, chunking and vector store
+  tools.py    Agent tools
+  main.py     FastAPI app
+  config.py   Settings
+templates/    Web page
+tests/        Tests with fake models
+evals/        Sample document, questions and scoring script
+```
+
+## Limitations
+
+- For local use. There is no login, all users share the documents, and requests are not checked for origin.
+- Chat memory is lost when the server restarts.
+- Scanned PDFs are not supported (no OCR).
+- Documents cannot be deleted from the page. Stop the server and delete `data/` to clear them all.
+- Web search scrapes DuckDuckGo and can stop working.
+- The evaluation set is small, so its scores show the flow works, not how it performs on real documents.
 
 ## License
 
-MIT
+[MIT](LICENSE)

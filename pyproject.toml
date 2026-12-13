@@ -3,9 +3,6 @@ name = "chatbot"
 version = "0.1.0"
 description = "LLM-powered chatbot with FastAPI, LangChain, LangGraph, and Gemini"
 readme = "README.md"
-authors = [
-    { name = "srinivasvmax", email = "srinivas.c@vmaxindia.com" }
-]
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.109.0",
@@ -21,6 +18,10 @@ dependencies = [
     "pytz>=2024.1",
     "beautifulsoup4>=4.12.0",
     "pydantic-settings>=2.1.0",
+    "langchain-chroma>=0.2",
+    "langchain-text-splitters>=0.3",
+    "pypdf>=5",
+    "python-multipart>=0.0.9",
 ]
 
 [project.scripts]
@@ -29,3 +30,8 @@ chatbot = "chatbot:main"
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

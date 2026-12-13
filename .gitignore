@@ -152,3 +152,6 @@ Thumbs.db
 # Project specific
 *.log
 *.sqlite
+
+# Indexed documents
+data/

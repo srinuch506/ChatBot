@@ -1,7 +1,8 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 import jinja2
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -10,7 +11,8 @@ import json
 import uuid
 
 from chatbot.config import get_settings
-from chatbot.agent import get_agent, touch_session
+from chatbot.agent import REPLY_NODES, get_agent, source_label, touch_session
+from chatbot.rag import get_store
 from chatbot.tools import TOOLS
 
 
@@ -24,6 +26,7 @@ class ChatResponse(BaseModel):
     session_id: str
     tool_calls: Optional[List[dict]] = None
     session_expired: bool = False
+    sources: List[str] = []
 
 
 class ToolInfo(BaseModel):
@@ -78,6 +81,58 @@ async def list_tools():
     ]
 
 
+@app.get("/api/documents")
+def list_documents():
+    """List indexed documents."""
+    return get_store().list_documents()
+
+
+@app.post("/api/documents")
+async def upload_document(file: UploadFile):
+    """Index an uploaded PDF, TXT or Markdown file."""
+    # Keep only the file name, whichever path separator the client used
+    name = Path((file.filename or "").replace("\\", "/")).name
+    limit = get_settings().max_upload_mb * 1024 * 1024
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, f"File is larger than {get_settings().max_upload_mb} MB.")
+    try:
+        chunks = await run_in_threadpool(get_store().add_file, name, data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        print(f"Indexing {name} failed: {e}")
+        if "RESOURCE_EXHAUSTED" in str(e):
+            raise HTTPException(429, error_message(e))
+        raise HTTPException(502, "Indexing failed. Check the server log.")
+    return {"name": name, "chunks": chunks}
+
+
+def error_message(error: Exception) -> str:
+    if "RESOURCE_EXHAUSTED" in str(error):
+        return "The Gemini API rate limit was reached. Wait a minute and try again."
+    return str(error)
+
+
+def unique_sources(docs) -> List[str]:
+    return list(dict.fromkeys(source_label(doc) for doc in docs))
+
+
+def step_label(node: str, update: dict) -> Optional[str]:
+    """What the graph does next, judged from the node that just finished."""
+    if node == "route" and update["destination"] == "documents":
+        return "Searching documents"
+    if node == "retrieve":
+        return "Checking results"
+    if node == "grade":
+        return "Answering" if update["documents"] else "Nothing relevant yet"
+    if node == "rewrite":
+        return f"Searching again: {update['query']}"
+    if node == "agent" and update["messages"][-1].tool_calls:
+        return "Using " + ", ".join(tc["name"] for tc in update["messages"][-1].tool_calls)
+    return None
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
     """Chat with the AI assistant."""
@@ -116,6 +171,7 @@ async def chat(request: ChatRequest):
         session_id=session_id,
         tool_calls=tool_calls if tool_calls else None,
         session_expired=expired,
+        sources=unique_sources(result["documents"]),
     )
 
 
@@ -145,20 +201,36 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
 
             # Stream the response
             try:
-                async for chunk in agent.astream(inputs, config=config, stream_mode="messages"):
-                    msg_chunk = chunk[0]
-                    # Forward only the model's text: skip raw tool results, and
-                    # use .text because content may be a list of blocks
-                    if isinstance(msg_chunk, AIMessage) and msg_chunk.text:
-                        await websocket.send_json({
-                            "type": "token",
-                            "content": str(msg_chunk.text),
-                        })
+                sources = []
+                async for mode, payload in agent.astream(
+                    inputs, config=config, stream_mode=["messages", "updates"]
+                ):
+                    if mode == "messages":
+                        msg_chunk, metadata = payload
+                        # Forward only replies: the router and grader also call the
+                        # model. Use .text because content may be a list of blocks
+                        if (
+                            metadata.get("langgraph_node") in REPLY_NODES
+                            and isinstance(msg_chunk, AIMessage)
+                            and msg_chunk.text
+                        ):
+                            await websocket.send_json({"type": "token", "content": str(msg_chunk.text)})
+                        continue
+
+                    for node, update in payload.items():
+                        if node == "grade":
+                            sources = unique_sources(update["documents"])
+                        label = step_label(node, update)
+                        if label:
+                            await websocket.send_json({"type": "step", "label": label})
+
+                if sources:
+                    await websocket.send_json({"type": "sources", "sources": sources})
 
                 # Send completion
                 await websocket.send_json({"type": "complete", "status": True})
             except Exception as e:
-                await websocket.send_json({"type": "error", "message": str(e)})
+                await websocket.send_json({"type": "error", "message": error_message(e)})
 
             await websocket.send_json({"type": "typing", "status": False})
 
