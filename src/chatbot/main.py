@@ -10,7 +10,7 @@ import json
 import uuid
 
 from chatbot.config import get_settings
-from chatbot.agent import get_agent
+from chatbot.agent import get_agent, touch_session
 from chatbot.tools import TOOLS
 
 
@@ -23,15 +23,12 @@ class ChatResponse(BaseModel):
     response: str
     session_id: str
     tool_calls: Optional[List[dict]] = None
+    session_expired: bool = False
 
 
 class ToolInfo(BaseModel):
     name: str
     description: str
-
-
-# Store active sessions (in production, use Redis or database)
-active_sessions = {}
 
 
 @asynccontextmanager
@@ -93,6 +90,7 @@ async def chat(request: ChatRequest):
     inputs = {"messages": [HumanMessage(content=request.message)]}
 
     # Run the agent
+    expired = touch_session(session_id)
     config = {"configurable": {"thread_id": session_id}}
     result = await agent.ainvoke(inputs, config=config)
 
@@ -102,7 +100,9 @@ async def chat(request: ChatRequest):
 
     # Extract tool calls if any
     tool_calls = []
-    for msg in messages:
+    # The history holds earlier turns too: only report calls made for this input
+    start = max(i for i, msg in enumerate(messages) if msg.type == "human")
+    for msg in messages[start:]:
         if hasattr(msg, "tool_calls") and msg.tool_calls:
             for tc in msg.tool_calls:
                 tool_calls.append({
@@ -112,9 +112,10 @@ async def chat(request: ChatRequest):
                 })
 
     return ChatResponse(
-        response=last_message.content if hasattr(last_message, "content") else str(last_message),
+        response=str(last_message.text),
         session_id=session_id,
         tool_calls=tool_calls if tool_calls else None,
+        session_expired=expired,
     )
 
 
@@ -132,21 +133,26 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
             message_data = json.loads(data)
             user_message = message_data.get("message", "")
 
+            if touch_session(session_id):
+                await websocket.send_json({"type": "expired"})
+
             # Send typing indicator
             await websocket.send_json({"type": "typing", "status": True})
 
             # Prepare input
-            from langchain_core.messages import HumanMessage
+            from langchain_core.messages import AIMessage, HumanMessage
             inputs = {"messages": [HumanMessage(content=user_message)]}
 
             # Stream the response
             try:
                 async for chunk in agent.astream(inputs, config=config, stream_mode="messages"):
                     msg_chunk = chunk[0]
-                    if hasattr(msg_chunk, "content") and msg_chunk.content:
+                    # Forward only the model's text: skip raw tool results, and
+                    # use .text because content may be a list of blocks
+                    if isinstance(msg_chunk, AIMessage) and msg_chunk.text:
                         await websocket.send_json({
                             "type": "token",
-                            "content": msg_chunk.content,
+                            "content": str(msg_chunk.text),
                         })
 
                 # Send completion

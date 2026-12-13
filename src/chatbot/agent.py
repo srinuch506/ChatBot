@@ -1,3 +1,4 @@
+import time
 from typing import Annotated, List, Sequence
 from typing_extensions import TypedDict
 
@@ -5,6 +6,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, System
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt import ToolNode
 
 from chatbot.config import get_settings
@@ -13,6 +15,26 @@ from chatbot.tools import TOOLS
 
 class AgentState(TypedDict):
     messages: Annotated[Sequence[BaseMessage], add_messages]
+
+
+# Conversation history per session, held in memory (lost on server restart)
+checkpointer = InMemorySaver()
+_last_input: dict[str, float] = {}
+
+
+def touch_session(session_id: str) -> bool:
+    """Record new input for a session and drop sessions that sat idle too long.
+
+    Returns True if this session had history that has just expired.
+    """
+    now = time.monotonic()
+    timeout = get_settings().session_timeout_seconds
+    idle = [sid for sid, seen in _last_input.items() if now - seen > timeout]
+    for sid in idle:
+        checkpointer.delete_thread(sid)
+        del _last_input[sid]
+    _last_input[session_id] = now
+    return session_id in idle
 
 
 def create_agent():
@@ -40,7 +62,8 @@ You can:
 - Perform mathematical calculations
 - Get current time in any timezone
 
-Use tools when appropriate to answer user questions accurately. Be concise and helpful."""
+Use tools when appropriate to answer user questions accurately. Be concise and helpful.
+Write math in plain text (for example 23 × 47), not LaTeX."""
 
     def call_model(state: AgentState, config: RunnableConfig) -> AgentState:
         """Call the LLM with the current state."""
@@ -83,7 +106,7 @@ Use tools when appropriate to answer user questions accurately. Be concise and h
     workflow.add_edge("tools", "agent")
 
     # Compile the graph
-    app = workflow.compile()
+    app = workflow.compile(checkpointer=checkpointer)
     return app
 
 

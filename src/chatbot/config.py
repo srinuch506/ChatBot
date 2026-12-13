@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     model_name: str = "gemini-2.0-flash-exp"
     temperature: float = 0.7
     max_tokens: int = 4096
+    session_timeout_seconds: int = 600
 
     class Config:
         env_file = ".env"
