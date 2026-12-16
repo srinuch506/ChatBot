@@ -40,3 +40,39 @@ def test_large_file_waits_out_the_rate_limit(store, monkeypatch):
     count = store.add_file("long.txt", b"word " * 1000)
     assert waits == [60]
     assert store.list_documents() == [{"name": "long.txt", "chunks": count}]
+
+
+def test_keyword_search_finds_an_exact_code(store):
+    for number in range(8):
+        store.add_file(f"{number}.txt", f"General policy note number {number}.".encode())
+    store.add_file("code.txt", b"Expense code ZX-481 covers travel.")
+    assert "code.txt" in [doc.metadata["source"] for doc in store.search("ZX-481", 2)]
+
+
+
+def test_files_belong_to_their_session(store):
+    store.add_file("a.txt", b"Alpha policy text.", "one")
+    store.add_file("a.txt", b"Beta policy text.", "two")  # same name, other session: not a replacement
+    assert [doc.page_content for doc in store.search("policy", 10, "one")] == ["Alpha policy text."]
+    assert store.list_documents("two") == [{"name": "a.txt", "chunks": 1}]
+    assert store.search("policy", 10, "three") == []
+
+
+def test_ending_a_session_deletes_its_files(store):
+    store.add_file("a.txt", b"Alpha policy text.", "one")
+    store.add_file("b.txt", b"Beta policy text.", "two")
+    store.delete_session("one")
+    assert store.list_documents("one") == []
+    assert store.list_documents("two") == [{"name": "b.txt", "chunks": 1}]
+    store.clear()
+    assert store.list_documents("two") == []
+
+
+def test_idle_session_files_expire(store, monkeypatch):
+    from chatbot import agent
+
+    store.add_file("a.txt", b"Alpha policy text.", "idle")
+    monkeypatch.setattr(agent.get_settings(), "session_timeout_seconds", -1)
+    agent.touch_session("idle", store)  # a session that has been seen, and is now past the timeout
+    assert agent.touch_session("other", store) is False
+    assert store.list_documents("idle") == []

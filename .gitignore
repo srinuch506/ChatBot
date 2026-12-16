@@ -89,8 +89,7 @@ Pipfile.lock
 # poetry
 poetry.lock
 
-# uv
-uv.lock
+# uv (uv.lock is committed for reproducible installs)
 
 # pdm
 .pdm.toml

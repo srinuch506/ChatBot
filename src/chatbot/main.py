@@ -1,17 +1,18 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 import jinja2
-from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Any, AsyncIterator, List, Optional, cast
+import asyncio
 import json
 import uuid
 
 from chatbot.config import get_settings
-from chatbot.agent import REPLY_NODES, get_agent, source_label, touch_session
+from langchain_core.runnables import RunnableConfig
+from chatbot.agent import REPLY_NODES, InputState, end_session, expire_idle, get_agent, source_label, touch_session
 from chatbot.rag import get_store
 from chatbot.tools import TOOLS
 
@@ -34,17 +35,30 @@ class ToolInfo(BaseModel):
     description: str
 
 
+async def sweep_idle_sessions() -> None:
+    """Expire idle sessions, and their files, even when nobody is sending messages."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await run_in_threadpool(expire_idle, get_store())
+        except Exception as e:
+            print(f"Session sweep failed: {e}")
+
+
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(_: FastAPI):
     # Startup
     print("Starting chatbot server...")
+    get_store().clear()  # sessions are lost on restart, so files left over belong to nobody
+    sweeper = asyncio.create_task(sweep_idle_sessions())
     yield
     # Shutdown
+    sweeper.cancel()
     print("Shutting down chatbot server...")
 
 
 app = FastAPI(
-    title="Gemini Chatbot",
+    title="Personal Assistant",
     description="LLM-powered chatbot with FastAPI, LangGraph, and Gemini",
     version="0.1.0",
     lifespan=lifespan,
@@ -82,30 +96,70 @@ async def list_tools():
 
 
 @app.get("/api/documents")
-def list_documents():
-    """List indexed documents."""
-    return get_store().list_documents()
+def list_documents(session_id: str):
+    """List the documents uploaded in a session."""
+    return get_store().list_documents(session_id)
 
 
-@app.post("/api/documents")
-async def upload_document(file: UploadFile):
-    """Index an uploaded PDF, TXT or Markdown file."""
+@app.delete("/api/sessions/{session_id}", status_code=204)
+def delete_session(session_id: str):
+    """End a session: its history and its documents."""
+    end_session(session_id, get_store())
+
+
+# Upload jobs, held in memory (lost on server restart)
+uploads: dict[str, dict] = {}
+MAX_REMEMBERED_UPLOADS = 50
+
+
+def run_upload(store, job: dict, chunks: list) -> None:
+    """Index in the background, recording progress on the job."""
+
+    def progress(done: int):
+        job.update(status="indexing", done=done, waiting=0)
+
+    def waiting(seconds: int):
+        job["waiting"] = seconds  # the UI tells the user why progress paused
+
+    try:
+        store.index(job["name"], chunks, progress, waiting)
+        job["status"] = "done"
+    except Exception as e:
+        print(f"Indexing {job['name']} failed: {e}")
+        limited = "RESOURCE_EXHAUSTED" in str(e)
+        job.update(status="failed", error=error_message(e) if limited else "Indexing failed. Check the server log.")
+
+
+@app.get("/api/uploads/{job_id}")
+def upload_status(job_id: str):
+    if job_id not in uploads:
+        raise HTTPException(404, "Unknown upload. The server may have restarted.")
+    return uploads[job_id]
+
+
+@app.post("/api/documents", status_code=202)
+async def upload_document(file: UploadFile, background_tasks: BackgroundTasks, session_id: str = Form(...)):
+    """Check an uploaded PDF, TXT or Markdown file, then index it in the background for one session."""
     # Keep only the file name, whichever path separator the client used
     name = Path((file.filename or "").replace("\\", "/")).name
     limit = get_settings().max_upload_mb * 1024 * 1024
     data = await file.read(limit + 1)
     if len(data) > limit:
         raise HTTPException(413, f"File is larger than {get_settings().max_upload_mb} MB.")
+    store = get_store()
     try:
-        chunks = await run_in_threadpool(get_store().add_file, name, data)
+        chunks = await run_in_threadpool(store.prepare, name, data, session_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    except Exception as e:
-        print(f"Indexing {name} failed: {e}")
-        if "RESOURCE_EXHAUSTED" in str(e):
-            raise HTTPException(429, error_message(e))
-        raise HTTPException(502, "Indexing failed. Check the server log.")
-    return {"name": name, "chunks": chunks}
+
+    finished = [key for key, job in uploads.items() if job["status"] in ("done", "failed")]
+    for key in finished[: max(0, len(uploads) - MAX_REMEMBERED_UPLOADS + 1)]:
+        del uploads[key]
+    touch_session(session_id, store)  # the upload counts as activity, so the files outlive the idle timer
+    job = {"id": str(uuid.uuid4()), "name": name, "status": "queued", "done": 0, "total": len(chunks), "waiting": 0, "error": None}
+    uploads[job["id"]] = job
+    background_tasks.add_task(run_upload, store, job, chunks)
+    return job
 
 
 def error_message(error: Exception) -> str:
@@ -142,11 +196,11 @@ async def chat(request: ChatRequest):
     # Prepare input for the agent
     from langchain_core.messages import HumanMessage
 
-    inputs = {"messages": [HumanMessage(content=request.message)]}
+    inputs: InputState = {"messages": [HumanMessage(content=request.message)]}
 
     # Run the agent
-    expired = touch_session(session_id)
-    config = {"configurable": {"thread_id": session_id}}
+    expired = touch_session(session_id, get_store())
+    config: RunnableConfig = {"configurable": {"thread_id": session_id}}
     result = await agent.ainvoke(inputs, config=config)
 
     # Extract the response
@@ -180,7 +234,7 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
     """WebSocket endpoint for real-time chat."""
     await websocket.accept()
     agent = get_agent()
-    config = {"configurable": {"thread_id": session_id}}
+    config: RunnableConfig = {"configurable": {"thread_id": session_id}}
 
     try:
         while True:
@@ -189,7 +243,7 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
             message_data = json.loads(data)
             user_message = message_data.get("message", "")
 
-            if touch_session(session_id):
+            if touch_session(session_id, get_store()):
                 await websocket.send_json({"type": "expired"})
 
             # Send typing indicator
@@ -197,14 +251,14 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
 
             # Prepare input
             from langchain_core.messages import AIMessage, HumanMessage
-            inputs = {"messages": [HumanMessage(content=user_message)]}
+            inputs: InputState = {"messages": [HumanMessage(content=user_message)]}
 
             # Stream the response
             try:
                 sources = []
-                async for mode, payload in agent.astream(
-                    inputs, config=config, stream_mode=["messages", "updates"]
-                ):
+                # With a list of stream modes, each item is a (mode, payload) pair
+                stream = agent.astream(inputs, config=config, stream_mode=["messages", "updates"])
+                async for mode, payload in cast(AsyncIterator[tuple[str, Any]], stream):
                     if mode == "messages":
                         msg_chunk, metadata = payload
                         # Forward only replies: the router and grader also call the

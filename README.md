@@ -31,8 +31,8 @@ flowchart TD
 |------|--------------|
 | `route` | Chooses between the agent and the documents, and turns a follow-up into a standalone search query |
 | `agent` / `tools` | Tool-calling loop |
-| `retrieve` | Similarity search in Chroma |
-| `grade` | Keeps only the chunks that help answer the question |
+| `retrieve` | Hybrid search: vectors in Chroma and BM25 keywords, merged by rank |
+| `grade` | Reranks the candidates and keeps up to `TOP_K` that help answer |
 | `rewrite` | Tries a differently worded query, at most twice |
 | `answer` | Answers from the kept chunks and cites them |
 | `not_found` | Says so, without calling the model |
@@ -55,6 +55,10 @@ Open <http://localhost:8000>, upload `evals/sample_handbook.md` and ask "How man
 - **Grading after retrieval.** Vector search always returns its closest chunks, even when none are relevant.
 - **Chunks of 1000 characters with 150 overlap.** Large enough to hold a whole policy paragraph, with overlap so a sentence on a boundary is not lost. `top_k` is 4.
 - **A limit of two rewrites.** The loop always ends, and an unanswerable question costs a known number of calls.
+- **Hybrid search.** Vectors match meaning, BM25 matches exact words such as codes and names. The grader then reranks, with no extra model call.
+- **Web results are untrusted.** After a search, the rest of the turn can use only the calculator and the clock. This is enforced in code. Results from earlier turns are not sent to the model again.
+- **Bounded history.** The model sees the last few turns, cut at a user message.
+- **Background indexing.** An upload returns at once and the page shows progress.
 - **No tools in the `answer` node.** Instructions hidden in a document cannot trigger a tool from there.
 - **No `eval` in the calculator.** Tool arguments come from the model, so they are untrusted. The calculator walks the syntax tree and allows only arithmetic.
 
@@ -71,15 +75,17 @@ The evaluation asks 15 questions about a fictional handbook, 12 answerable and 3
 - **Faithful answers:** a model judge finds every claim supported by the cited chunks
 - **Correct "not found":** unanswerable questions are refused
 
-Results with `gemini-2.5-flash` on 13 December 2026: retrieval 12/12, faithful 12/12, correct "not found" 3/3. The handbook splits into only 6 chunks and 4 are retrieved, so the retrieval score is an easy one.
+Results with `gemini-2.5-flash` on 13 December 2026: retrieval 12/12, faithful 12/12, correct "not found" 3/3. These were measured before hybrid search and reranking were added. The handbook splits into only 6 chunks and 4 are retrieved, so the retrieval score is an easy one.
 
 ## API
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/` | Chat page |
-| GET | `/api/documents` | List indexed documents |
-| POST | `/api/documents` | Upload a PDF, TXT or Markdown file |
+| GET | `/api/documents?session_id=` | List the documents uploaded in a session |
+| DELETE | `/api/sessions/{id}` | End a session and delete its documents |
+| POST | `/api/documents` | Upload a PDF, TXT or Markdown file (form fields `file` and `session_id`); returns a job |
+| GET | `/api/uploads/{id}` | Upload progress |
 | GET | `/api/tools` | List tools |
 | GET | `/api/health` | Health check |
 | POST | `/api/chat` | Send a message |
@@ -99,7 +105,9 @@ Set these in `.env`.
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | Server address |
 | `SESSION_TIMEOUT_SECONDS` | `600` | Idle time before chat memory is cleared |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | `1000` / `150` | Text splitting |
-| `TOP_K` | `4` | Chunks retrieved per search |
+| `TOP_K` | `4` | Most chunks used in an answer |
+| `CANDIDATE_K` | `10` | Chunks fetched before reranking |
+| `HISTORY_TURNS` | `6` | User turns sent to the model |
 | `MAX_REWRITES` | `2` | Query retries |
 | `MAX_UPLOAD_MB` | `10` | Upload size limit |
 
@@ -119,8 +127,9 @@ evals/        Sample document, questions and scoring script
 
 ## Limitations
 
-- For local use. There is no login, all users share the documents, and requests are not checked for origin.
-- Chat memory is lost when the server restarts.
+- For local use. There is no login and requests are not checked for origin. Uploaded documents belong to the session that uploaded them. Another session cannot see them.
+- Chat memory and upload jobs are lost when the server restarts. Uploaded documents are deleted with their session: after the idle timeout (`SESSION_TIMEOUT_SECONDS`), on New chat, and on server start.
+- Keyword search reads every chunk on each query, which suits a small local collection only.
 - Scanned PDFs are not supported (no OCR).
 - Documents cannot be deleted from the page. Stop the server and delete `data/` to clear them all.
 - Web search scrapes DuckDuckGo and can stop working.
